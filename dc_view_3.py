@@ -31,6 +31,15 @@ import requests
 from bs4 import BeautifulSoup
 from PIL import Image, ImageFile
 
+try:  # Cloudflare(HTTP 403) 우회: 브라우저 TLS/HTTP2 지문을 흉내내는 curl_cffi (없으면 requests 폴백)
+    from curl_cffi import requests as cffi_requests
+    from curl_cffi.requests.exceptions import RequestException as CffiRequestException
+
+    DC_HTTP_EXC = (requests.RequestException, CffiRequestException)
+except ImportError:  # curl_cffi 미설치 환경
+    cffi_requests = None
+    DC_HTTP_EXC = (requests.RequestException,)
+
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 Image.MAX_IMAGE_PIXELS = 200_000_000
 
@@ -56,9 +65,11 @@ DEFAULT_CONFIG = {
     "disable_notification": False,
 }
 
-UA = (
+# curl_cffi 미설치 시 폴백(requests)에서만 쓰는 User-Agent.
+# curl_cffi 경로에서는 impersonate="chrome" 이 UA·헤더를 브라우저와 같게 맞춘다.
+UA_FALLBACK = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 TG_PHOTO_MAX = 10 * 1024 * 1024  # sendPhoto 10MB
@@ -293,14 +304,21 @@ class DC:
     @property
     def s(self):
         if not hasattr(self.local, "s"):
-            sess = requests.Session()
-            sess.headers.update(
-                {
-                    "User-Agent": UA,
-                    "Accept-Language": "ko-KR,ko;q=0.9",
-                    "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-                }
-            )
+            if cffi_requests is not None:
+                # Cloudflare 403 우회: 브라우저 지문(TLS/HTTP2)까지 같은 세션.
+                # User-Agent 는 impersonate="chrome" 이 맞추므로 덮어쓰지 않는다.
+                sess = cffi_requests.Session(impersonate="chrome")
+                sess.headers.update({"Accept-Language": "ko-KR,ko;q=0.9"})
+            else:
+                log("⚠ curl_cffi 미설치 → requests 폴백으로 진행 (Cloudflare 403 가능)")
+                sess = requests.Session()
+                sess.headers.update(
+                    {
+                        "User-Agent": UA_FALLBACK,
+                        "Accept-Language": "ko-KR,ko;q=0.9",
+                        "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+                    }
+                )
             self.local.s = sess
         return self.local.s
 
@@ -314,7 +332,11 @@ class DC:
                 if r.status_code == 200:
                     return r
                 last = Exception(f"HTTP {r.status_code}")
-            except requests.RequestException as e:
+                try:
+                    r.close()
+                except Exception:
+                    pass
+            except DC_HTTP_EXC as e:
                 last = e
             time.sleep(1.5 * (i + 1))
         raise last
@@ -805,12 +827,15 @@ def send_post(tg, cfg, post):
 def collect_gallery(dc, url, pages):
     base, gid, keep = parse_gallery_url(url)
     gname, found, seen_no = gid, [], set()
+    pages_ok, last_err = 0, None
     for p in range(1, pages + 1):
         try:
             soup = dc.html(list_url(base, gid, keep, p))
         except Exception as e:
+            last_err = e
             log(f"  {gid} {p}페이지 로드 실패: {e}")
             continue
+        pages_ok += 1
         n, posts = parse_list(soup)
         if n:
             gname = n
@@ -820,7 +845,7 @@ def collect_gallery(dc, url, pages):
             seen_no.add(po["no"])
             found.append(po)
         time.sleep(1.0)
-    return base, gid, gname, found
+    return base, gid, gname, found, pages_ok, last_err
 
 
 def run_once(cfg, tg, dc, state, mark_only=False, deadline=None):
@@ -830,6 +855,9 @@ def run_once(cfg, tg, dc, state, mark_only=False, deadline=None):
         return deadline is not None and time.time() > deadline
 
     seen_urls = set()
+    galleries_tried = 0
+    loaded_pages = 0
+    last_load_err = None
     for url in cfg["galleries"]:
         if url in seen_urls:  # config 에 같은 URL 이 중복돼 있어도 한 번만 처리
             continue
@@ -837,11 +865,16 @@ def run_once(cfg, tg, dc, state, mark_only=False, deadline=None):
         if time_up():
             log("시간 상한 도달 → 남은 갤러리는 다음 실행에서 처리")
             break
+        galleries_tried += 1
         try:
-            base, gid, gname, posts = collect_gallery(dc, url, int(cfg["pages"]))
+            base, gid, gname, posts, pages_ok, load_err = collect_gallery(dc, url, int(cfg["pages"]))
         except Exception as e:
+            last_load_err = e
             log(f"갤러리 처리 실패 {url}: {e}")
             continue
+        loaded_pages += pages_ok
+        if pages_ok == 0:
+            last_load_err = load_err
         new = [p for p in posts if f"{gid}:{p['no']}" not in state["seen"]]
         new.sort(key=lambda p: int(p["no"]))  # 오래된 글부터
         log(f"[{gname}] 전체 {len(posts)}개 중 신규 {len(new)}개")
@@ -891,6 +924,14 @@ def run_once(cfg, tg, dc, state, mark_only=False, deadline=None):
                 f.cancel()
         save_state(state)
 
+    # 모든 갤러리·모든 페이지가 로드 실패(예: HTTP 403 Cloudflare 차단)했으면
+    # 조용히 성공(exit 0)하지 않고 실패로 종료해 Actions 에 드러나게 한다.
+    if galleries_tried and loaded_pages == 0:
+        raise RuntimeError(
+            f"모든 갤러리·페이지 로드 실패 (갤러리 {galleries_tried}개 시도, 성공 페이지 0개) — "
+            f"Cloudflare 차단(HTTP 403) 등으로 수집 불가. 마지막 오류: {last_load_err!r}"
+        )
+
 
 def main():
     ap = argparse.ArgumentParser(description="DCInside → Telegram (1회 실행 후 종료)")
@@ -920,7 +961,7 @@ def main():
         run_once(cfg, tg, dc, state, mark_only=args.mark_seen, deadline=deadline)
     except Exception as e:
         save_state(state)
-        log(f"순회 중 오류: {e!r}")
+        log(f"❌ 순회 중 오류: {e!r}")
         sys.exit(1)
 
     save_state(state)
